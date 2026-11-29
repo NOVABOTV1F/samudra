@@ -48,19 +48,18 @@ const V1_MODELS = [
 const V3_BASE = (
   process.env.CLAUDE_BASE_URL ||
   process.env.CODEX_RELAY_BASE_URL ||
-  "https://codex-relay.codes/v1"
+  process.env.DKEY_BASE_URL ||
+  "https://dkey.my.id/v1"
 ).replace(/\/$/, "");
 
+// V3 sekarang pakai dkey (gpt-6-luna) — lebih murah & stabil
 const V3_MODELS = [
-  "claude-opus-5",
-  "claude-opus-4-5",
-  "claude-opus-4",
-  "claude-sonnet-4-5",
-  "claude-sonnet-4",
-  "claude-3-5-sonnet-latest",
-  "gpt-4o",
-  "gpt-4.1",
-  "auto",
+  "dkey/gpt-6-luna",
+  "dkey/deepseek-v4.1-flash",
+  "dkey/glm-5.3-flash",
+  "dkey/kimi-k3",
+  "dkey/gpt-6-astra",
+  "dkey/claude-sonnet-5.5",
 ];
 
 /** Hanya model Groq yang masih aktif (tanpa mixtral decommissioned) */
@@ -93,7 +92,7 @@ function v1Key() {
 }
 
 function v3Key() {
-  return envKey(["FREEMODELV3", "CODEX_RELAY_KEY", "CODEX_RELAY_API_KEY", "FREEMODELCLAUDE"]);
+  return envKey(["FREEMODELV3", "API_KEY", "DKEY_API_KEY", "CODEX_RELAY_KEY", "CODEX_RELAY_API_KEY", "FREEMODELCLAUDE"]);
 }
 
 type StreamResult =
@@ -106,88 +105,55 @@ async function openaiChatStream(
   model: string,
   system: string,
   messages: { role: string; content: string }[],
-  signal: AbortSignal,
-  providerTag: string,
+  signal: AbortSignal | null | undefined,
+  tag: string,
 ): Promise<StreamResult> {
-  const root = base.replace(/\/$/, "");
-  const urls = root.endsWith("/v1")
-    ? [`${root}/chat/completions`]
-    : [`${root}/v1/chat/completions`, `${root}/chat/completions`];
-
-  let lastStatus = 0;
-  let lastBody = "";
-
-  for (const url of urls) {
-    try {
-      const upstream = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${key}`,
-        },
-        body: JSON.stringify({
-          model,
-          stream: true,
-          temperature: 0.7,
-          messages: [{ role: "system", content: system }, ...messages],
+  try {
+    const upstream = await fetch(`${base}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${key}`,
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify({
+        model,
+        stream: true,
+        messages: [{ role: "system", content: system }, ...messages],
+      }),
+      signal: signal ?? undefined,
+    });
+    if (upstream.ok && upstream.body) {
+      return {
+        ok: true,
+        response: new Response(upstream.body, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            Connection: "keep-alive",
+          },
         }),
-        signal,
-      });
-
-      if (upstream.ok && upstream.body) {
-        return {
-          ok: true,
-          response: new Response(upstream.body, {
-            status: 200,
-            headers: {
-              "Content-Type": "text/event-stream; charset=utf-8",
-              "Cache-Control": "no-cache, no-transform",
-              "X-Samudra-Provider": providerTag,
-              "X-Samudra-Model": model,
-              "X-Samudra-Version": "1.7.2",
-            },
-          }),
-        };
-      }
-
-      lastStatus = upstream.status;
-      lastBody = await upstream.text().catch(() => "");
-    } catch (e) {
-      lastStatus = 0;
-      lastBody = e instanceof Error ? e.message : "network";
+      };
     }
+    const body = await upstream.text().catch(() => "");
+    return { ok: false, status: upstream.status, body };
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { ok: false, status: 502, body: msg };
   }
-
-  return { ok: false, status: lastStatus, body: lastBody.slice(0, 400) };
 }
 
-function isInvalidKey(status: number, body: string): boolean {
-  const b = body.toLowerCase();
-  return (
-    status === 401 ||
-    status === 403 ||
-    b.includes("invalid_api_key") ||
-    b.includes("invalid api key") ||
-    b.includes("authentication_error") ||
-    (b.includes("does not exist") && b.includes("api key"))
-  );
+function isInvalidKey(status: number, body: string) {
+  return status === 401 || status === 403 || /invalid.?api.?key|incorrect api key|unauthorized/i.test(body);
+}
+function isQuota(body: string) {
+  return /insufficient|quota|balance|billing|payment|credits?/i.test(body);
 }
 
-function isQuota(body: string): boolean {
-  const b = body.toLowerCase();
-  if (b.includes("invalid_api_key") || b.includes("invalid api key")) return false;
-  return (
-    b.includes("insufficient balance") ||
-    b.includes("insufficient_quota") ||
-    b.includes("insufficient_balance") ||
-    (b.includes("quota") && !b.includes("invalid")) ||
-    (b.includes("balance") && b.includes("insufficient"))
-  );
-}
-
-function explainUpstream(tag: string, status: number, body: string): string {
+function explainUpstream(tag: string, status: number, body: string) {
   if (isInvalidKey(status, body)) {
-    return `${tag}: API key ditolak provider. Pastikan FREEMODELV3 = key sk-… dari codex-relay (Create key), lengkap, tanpa spasi/tanda kutip, lalu Deploy ulang.`;
+    return `${tag}: API key ditolak. Pastikan FREEMODELV3 atau API_KEY = token dkey.my.id, lengkap, tanpa spasi, lalu Deploy ulang.`;
   }
   if (isQuota(body)) {
     return `${tag}: kuota/saldo provider habis. Cek balance di dashboard.`;
@@ -291,36 +257,17 @@ export const Route = createFileRoute("/api/chat")({
             return Response.json(
               {
                 error:
-                  "V3: set secret FREEMODELV3 = key sk-… dari codex-relay.codes (Create key) → Deploy.",
+                  "V3: set secret FREEMODELV3 atau API_KEY = token dari dkey.my.id → Deploy.",
               },
               { status: 503 },
-            );
-          }
-
-          if (k3.startsWith("fe_oa_") || k3.startsWith("fm_")) {
-            return Response.json(
-              {
-                error:
-                  "V3 pakai Codex Relay. Ganti FREEMODELV3 ke key sk-… (bukan fe_oa_/fm_).",
-              },
-              { status: 502 },
-            );
-          }
-
-          if (!k3.startsWith("sk-") && !k3.startsWith("sk_")) {
-            return Response.json(
-              {
-                error:
-                  "FREEMODELV3 harus key sk-… dari codex-relay.codes. Edit secret, tempel key lengkap, Deploy.",
-              },
-              { status: 502 },
             );
           }
 
           const preferred = (
             process.env.CLAUDE_MODEL ||
             process.env.V3_MODEL ||
-            "claude-opus-5"
+            process.env.MODEL ||
+            "dkey/gpt-6-luna"
           ).trim();
           const list = preferred
             ? [preferred, ...V3_MODELS.filter((m) => m !== preferred)]
@@ -328,7 +275,7 @@ export const Route = createFileRoute("/api/chat")({
 
           let last: StreamResult | null = null;
 
-          for (const base of [V3_BASE, "https://codex-relay.codes/v1"]) {
+          for (const base of [V3_BASE, "https://dkey.my.id/v1"]) {
             for (const model of list) {
               const res = await openaiChatStream(
                 base,
@@ -398,37 +345,47 @@ export const Route = createFileRoute("/api/chat")({
                   status: 200,
                   headers: {
                     "Content-Type": "text/event-stream; charset=utf-8",
-                    "X-Samudra-Provider": "groq",
-                    "X-Samudra-Model": model,
-                    "X-Samudra-Version": "1.7.2",
+                    "Cache-Control": "no-cache, no-transform",
+                    Connection: "keep-alive",
                   },
                 });
               }
-              const t = await upstream.text().catch(() => "");
-              // skip decommissioned, coba model berikutnya
-              if (/decommissioned|not supported|model_/i.test(t)) {
-                last = `${model}: decommissioned/unsupported`;
-                continue;
-              }
-              if (upstream.status === 401 || upstream.status === 403) {
+              last = await upstream.text().catch(() => "");
+              if (isInvalidKey(upstream.status, last)) {
                 return Response.json(
-                  { error: "V2: GROQ_API_KEY ditolak. Buat key baru di console.groq.com." },
+                  { error: explainUpstream("V2", upstream.status, last) },
                   { status: 502 },
                 );
               }
-              last = `${upstream.status} ${t.slice(0, 160)}`;
-            } catch (e) {
-              last = e instanceof Error ? e.message : "err";
+            } catch (e: unknown) {
+              last = e instanceof Error ? e.message : String(e);
             }
           }
           return Response.json(
-            {
-              error: `V2 Groq gagal. ${last || "Cek GROQ_API_KEY & model."}`,
-            },
+            { error: explainUpstream("V2", 502, last) },
             { status: 502 },
           );
         }
 
+        // brain / default: local pathways first, optional cloud fallback
+        const hit = matchBrain(pathways, query);
+        if (hit) {
+          return textToSseStream(hit.answer.replaceAll("{{query}}", query));
+        }
+
+        // optional cloud fallbacks if keys exist
+        if (k3) {
+          const res = await openaiChatStream(
+            V3_BASE,
+            k3,
+            "dkey/gpt-6-luna",
+            system,
+            messages,
+            request.signal,
+            "claude",
+          );
+          if (res.ok) return res.response;
+        }
         if (k1) {
           const res = await openaiChatStream(
             V1_BASE,
@@ -441,18 +398,38 @@ export const Route = createFileRoute("/api/chat")({
           );
           if (res.ok) return res.response;
         }
-
-        const hit = matchBrain(query, pathways, 4);
-        if (hit) {
-          return new Response(textToSseStream(hit.answer), {
-            status: 200,
-            headers: { "Content-Type": "text/event-stream; charset=utf-8", "X-Samudra-Brain": "1" },
-          });
+        if (groqKey) {
+          try {
+            const upstream = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${groqKey}`,
+              },
+              body: JSON.stringify({
+                model: GROQ_MODELS[0],
+                stream: true,
+                messages: [{ role: "system", content: system }, ...messages],
+              }),
+              signal: request.signal,
+            });
+            if (upstream.ok && upstream.body) {
+              return new Response(upstream.body, {
+                status: 200,
+                headers: {
+                  "Content-Type": "text/event-stream; charset=utf-8",
+                  "Cache-Control": "no-cache, no-transform",
+                  Connection: "keep-alive",
+                },
+              });
+            }
+          } catch {
+            /* */
+          }
         }
-        return new Response(textToSseStream(fallbackAnswer(query)), {
-          status: 200,
-          headers: { "Content-Type": "text/event-stream; charset=utf-8", "X-Samudra-Brain": "1" },
-        });
+
+        const fb = fallbackAnswer(query);
+        return textToSseStream(fb);
       },
     },
   },
